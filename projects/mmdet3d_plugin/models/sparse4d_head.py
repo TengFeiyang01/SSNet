@@ -50,6 +50,9 @@ class Sparse4DHead(BaseModule):
         cls_threshold_to_reg: float = -1,
         dn_loss_weight: float = 5.0,
         decouple_attn: bool = True,
+        query_score_head: dict = None,
+        query_selector: dict = None,
+        query_refine_layer: dict = None,
         init_cfg: dict = None,
         **kwargs,
     ):
@@ -94,6 +97,16 @@ class Sparse4DHead(BaseModule):
         self.decoder = build(decoder, BBOX_CODERS)
         self.loss_cls = build(loss_cls, LOSSES)
         self.loss_reg = build(loss_reg, LOSSES)
+
+        self.query_score_head = build(query_score_head, PLUGIN_LAYERS)
+        self.query_selector = build(query_selector, PLUGIN_LAYERS)
+        self.query_refine_layer = build(query_refine_layer, PLUGIN_LAYERS)
+        self.use_query_optimization = (
+            self.query_score_head is not None
+            and self.query_selector is not None
+            and self.query_refine_layer is not None
+        )
+
         self.op_config_map = {
             "temp_gnn": [temp_graph_model, ATTENTION],
             "gnn": [graph_model, ATTENTION],
@@ -185,6 +198,34 @@ class Sparse4DHead(BaseModule):
             batch_size, metas, dn_metas=self.sampler.dn_metas
         )
 
+        query_weight_free = None
+        selector_mode = "train" if self.training else "test"
+        if self.use_query_optimization:
+            # Score only learnable instances (free queries) to avoid harming dn anchors.
+            score, weight = self.query_score_head(instance_feature)
+            instance_feature, query_weight_free, _ = (
+                self.query_selector(
+                    instance_feature,
+                    score,
+                    weight,
+                    mode=selector_mode,
+                )
+            )
+            instance_feature = self.query_refine_layer(
+                instance_feature, query_weight_free
+            )
+
+            # Synchronize query suppression with reference points (anchor):
+            # Only trigger when selector actually suppresses tokens
+            # (e.g. hard top-k mask -> some query weights become exactly 0).
+            if query_weight_free is not None and torch.any(
+                query_weight_free <= 0
+            ):
+                free_mask = (query_weight_free > 0).to(
+                    dtype=anchor.dtype, device=anchor.device
+                )
+                anchor = anchor * free_mask
+
         # ========= prepare for denosing training ============
         # 1. get dn metas: noisy-anchors and corresponding GT
         # 2. concat learnable instances and noisy instances
@@ -245,6 +286,13 @@ class Sparse4DHead(BaseModule):
             attn_mask[num_free_instance:, num_free_instance:] = dn_attn_mask
 
         anchor_embed = self.anchor_encoder(anchor)
+        if query_weight_free is not None:
+            # Only mask learnable/free anchors; dn anchors (appended after) keep their original anchor embedding.
+            num_free_instance = query_weight_free.shape[1]
+            anchor_embed = anchor_embed.clone()
+            anchor_embed[:, :num_free_instance] = (
+                anchor_embed[:, :num_free_instance] * query_weight_free
+            )
         if temp_anchor is not None:
             temp_anchor_embed = self.anchor_encoder(temp_anchor)
         else:
@@ -306,6 +354,38 @@ class Sparse4DHead(BaseModule):
                     instance_feature, anchor = self.instance_bank.update(
                         instance_feature, anchor, cls
                     )
+                    if self.use_query_optimization:
+                        # After instance_bank.update the token ordering may change
+                        # (propagated temporal tokens + top-k selected tokens), so re-score.
+                        num_free_instance = self.instance_bank.num_anchor
+                        score, weight = self.query_score_head(
+                            instance_feature[:, :num_free_instance]
+                        )
+                        instance_feature_free, out_weight, _ = self.query_selector(
+                            instance_feature[:, :num_free_instance],
+                            score,
+                            weight,
+                            mode=selector_mode,
+                        )
+                        instance_feature_free = self.query_refine_layer(
+                            instance_feature_free, out_weight
+                        )
+                        if out_weight is not None and torch.any(
+                            out_weight <= 0
+                        ):
+                            free_mask = (out_weight > 0).to(
+                                dtype=anchor.dtype,
+                                device=anchor.device,
+                            )
+                            anchor[:, :num_free_instance] = (
+                                anchor[:, :num_free_instance]
+                                * free_mask
+                            )
+                        instance_feature = torch.cat(
+                            [instance_feature_free, instance_feature[:, num_free_instance:]],
+                            dim=1,
+                        )
+                        query_weight_free = out_weight
                     if (
                         dn_metas is not None
                         and self.sampler.num_temp_dn_groups > 0
@@ -330,6 +410,12 @@ class Sparse4DHead(BaseModule):
                         )
                 if i != len(self.operation_order) - 1:
                     anchor_embed = self.anchor_encoder(anchor)
+                    if self.use_query_optimization and query_weight_free is not None:
+                        num_free_instance = query_weight_free.shape[1]
+                        anchor_embed = anchor_embed.clone()
+                        anchor_embed[:, :num_free_instance] = (
+                            anchor_embed[:, :num_free_instance] * query_weight_free
+                        )
                 if (
                     len(prediction) > self.num_single_frame_decoder
                     and temp_anchor_embed is not None

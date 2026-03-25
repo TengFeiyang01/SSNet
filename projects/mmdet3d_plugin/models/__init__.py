@@ -6,6 +6,9 @@ from .blocks import (
     AsymmetricFFN,
 )
 from .instance_bank import InstanceBank
+from .query_score_head import QueryScoreHead
+from .query_selector import QuerySelector
+from .query_refine import QueryRefineLayer
 from .detection3d import (
     SparseBox3DDecoder,
     SparseBox3DTarget,
@@ -22,6 +25,9 @@ __all__ = [
     "DenseDepthNet",
     "AsymmetricFFN",
     "InstanceBank",
+    "QueryScoreHead",
+    "QuerySelector",
+    "QueryRefineLayer",
     "SparseBox3DDecoder",
     "SparseBox3DTarget",
     "SparseBox3DRefinementModule",
